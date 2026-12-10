@@ -5,6 +5,7 @@ import {
   type OrchestrationV2AppThread,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2LinkOrigin,
+  type OrchestrationV2ProviderThread,
   type OrchestratorMcpThreadImportInput,
   type OrchestratorMcpThreadImportResult,
   type ProviderInteractionMode,
@@ -13,6 +14,7 @@ import {
   type RuntimeMode,
   ThreadId,
 } from "@t3tools/contracts";
+import { deriveProviderThread } from "@t3tools/provider-core/server/IdAllocator";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
@@ -86,8 +88,14 @@ export class ThreadImportService extends Context.Service<
         readonly linkOrigin: OrchestrationV2LinkOrigin | undefined;
         /** Prepares the thread's checkout, only when this import creates the thread. */
         readonly workspace?: Effect.Effect<ImportedWorkspace, E>;
-        /** Reads the thread's own history, only when this import creates the thread. */
-        readonly historyItems?: Effect.Effect<ReadonlyArray<ImportedHistory.PortableTurnItem>, E>;
+        /**
+         * Reads the thread's own history and puts its provider sessions in place for its checkout,
+         * only when this import creates the thread. Its runs resume the sessions it returns.
+         */
+        readonly movedHistory?: (target: {
+          readonly threadId: ThreadId;
+          readonly worktreePath: string | null;
+        }) => Effect.Effect<ImportedHistory.MovedHistory, E>;
       },
     ) => Effect.Effect<OrchestratorMcpThreadImportResult, ThreadImportError | E>;
   }
@@ -141,10 +149,45 @@ const make = Effect.gen(function* () {
           .pipe(Effect.orElseSucceed(() => null));
         let landed = existing;
         if (existing === null) {
-          // Read before the checkout, so a history that cannot be read leaves nothing to undo.
-          const items = input.historyItems === undefined ? [] : yield* input.historyItems;
           const workspace = input.workspace === undefined ? undefined : yield* input.workspace;
+          const worktreePath =
+            workspace === undefined ? (input.worktreePath ?? null) : workspace.worktreePath;
+          const history =
+            input.movedHistory === undefined
+              ? { items: [], sessions: [] }
+              : yield* input
+                  .movedHistory({ threadId, worktreePath })
+                  .pipe(Effect.tapError(() => workspace?.undo ?? Effect.void));
           const now = yield* DateTime.now;
+          const providerThreads = history.sessions.map(
+            ({ providerInstanceId, movedHistorySeen, session }): OrchestrationV2ProviderThread => ({
+              id: deriveProviderThread({
+                driver: session.driver,
+                providerInstanceId,
+                nativeThreadId: session.nativeId,
+              }),
+              driver: session.driver,
+              providerInstanceId,
+              providerSessionId: null,
+              appThreadId: threadId,
+              ownerNodeId: null,
+              nativeThreadRef: {
+                driver: session.driver,
+                nativeId: session.nativeId,
+                strength: "strong",
+              },
+              nativeConversationHeadRef: null,
+              status: "idle",
+              firstRunOrdinal: null,
+              lastRunOrdinal: null,
+              handoffIds: [],
+              movedHistorySeen,
+              forkedFrom: null,
+              pendingBackgroundTasks: [],
+              createdAt: now,
+              updatedAt: now,
+            }),
+          );
           const thread: OrchestrationV2AppThread = {
             createdBy: "agent",
             creationSource: "mcp",
@@ -157,11 +200,11 @@ const make = Effect.gen(function* () {
             runtimeMode: input.runtimeMode,
             interactionMode: input.interactionMode,
             branch: workspace === undefined ? (input.branch ?? null) : workspace.branch,
-            worktreePath:
-              workspace === undefined ? (input.worktreePath ?? null) : workspace.worktreePath,
+            worktreePath,
             linkedPullRequest: null,
             branchPullRequest: null,
-            activeProviderThreadId: null,
+            activeProviderThreadId:
+              providerThreads[history.sessions.findIndex((session) => session.active)]?.id ?? null,
             historyOrigin: "v1_import",
             ...(workspace && input.subagentBranches?.length
               ? { movedSubagentBranches: input.subagentBranches.map(({ branch }) => branch) }
@@ -194,7 +237,16 @@ const make = Effect.gen(function* () {
                   occurredAt: now,
                   payload: thread,
                 },
-                ...historyEvents(threadId, items, input.messages),
+                ...historyEvents(threadId, history.items, input.messages),
+                ...providerThreads.map((providerThread): OrchestrationV2DomainEvent => ({
+                  id: EventId.make(`${IMPORT_EVENT_PREFIX}:provider-thread:${providerThread.id}`),
+                  type: "provider-thread.updated",
+                  threadId,
+                  driver: providerThread.driver,
+                  providerInstanceId: providerThread.providerInstanceId,
+                  occurredAt: now,
+                  payload: providerThread,
+                })),
               ],
             })
             .pipe(

@@ -12,6 +12,7 @@ import {
   OrchestratorMcpImportedHistory,
   type OrchestratorMcpImportedMessage,
   type ProjectId,
+  type ProviderInstanceId,
   type RuntimeMode,
   type ThreadGroup,
   type ThreadHandoffOption,
@@ -51,6 +52,7 @@ import { projectFolders } from "../../workspace/WorkspaceFolders.ts";
 import * as PeerForwarding from "../PeerForwarding.ts";
 import * as PeerLinks from "../PeerLinks.ts";
 import * as HandoffGit from "./HandoffGit.ts";
+import * as NativeSessionFiles from "./NativeSessionFiles.ts";
 
 /** What the thread there starts with, unless the move names its own. */
 const DEFAULT_CONTINUATION =
@@ -244,6 +246,7 @@ const make = Effect.gen(function* () {
   const forwarding = yield* PeerForwarding.PeerForwarding;
   const links = yield* PeerLinks.PeerLinks;
   const git = yield* HandoffGit.HandoffGit;
+  const nativeSessions = yield* NativeSessionFiles.NativeSessionFiles;
   const taskFolders = yield* TaskFolders.TaskFolders;
   const httpClient = yield* HttpClient.HttpClient;
   const fileSystem = yield* FileSystem.FileSystem;
@@ -574,26 +577,64 @@ const make = Effect.gen(function* () {
         ),
       );
 
-  /** The thread's portable history, as the JSON file the move uploads. */
-  const historyFile = (threadId: ThreadId) =>
-    threads.getThreadProjection(threadId).pipe(
-      Effect.flatMap((projection) =>
-        encodeHistory({
-          items: portableHistory(
-            projection.visibleTurnItems
-              .filter((row) => row.visibility !== "synthetic")
-              .map((row) => row.item),
-          ),
-        }),
-      ),
-      Effect.mapError(
-        () =>
-          new ThreadHandoffError({
-            reason: "failed",
-            message: "The thread's history could not be read.",
-          }),
-      ),
+  /**
+   * The thread's portable history and the provider sessions that can resume it from `cwd`, as
+   * the JSON file the move uploads.
+   */
+  const historyFile = Effect.fn("ThreadHandoff.historyFile")(function* (
+    threadId: ThreadId,
+    cwd: string | undefined,
+  ) {
+    const failed = (message: string) => new ThreadHandoffError({ reason: "failed", message });
+    const projection = yield* threads
+      .getThreadProjection(threadId)
+      .pipe(Effect.mapError(() => failed("The thread's history could not be read.")));
+    const items = portableHistory(
+      projection.visibleTurnItems
+        .filter((row) => row.visibility !== "synthetic")
+        .map((row) => row.item),
     );
+    // Items from before this thread ran, here or in an ancestor, count as run 0.
+    const ordinals = new Map(projection.runs.map((run) => [run.id, run.ordinal]));
+    const runOrdinals = items.map((item) =>
+      item.runId === null || item.threadId !== threadId ? 0 : (ordinals.get(item.runId) ?? 0),
+    );
+    // The newest session a later run would resume, per provider instance.
+    const newest = new Map<
+      ProviderInstanceId,
+      { readonly nativeId: string; readonly lastRun: number; readonly active: boolean }
+    >();
+    for (const candidate of projection.providerThreads) {
+      const { providerInstanceId, lastRunOrdinal: lastRun } = candidate;
+      const nativeId = candidate.nativeThreadRef?.nativeId;
+      if (
+        providerInstanceId !== null &&
+        nativeId != null &&
+        lastRun !== null &&
+        ["not_loaded", "idle", "active"].includes(candidate.status) &&
+        (newest.get(providerInstanceId)?.lastRun ?? 0) < lastRun
+      ) {
+        const active = candidate.id === projection.thread.activeProviderThreadId;
+        newest.set(providerInstanceId, { nativeId, lastRun, active });
+      }
+    }
+    const sessions: Array<OrchestratorMcpImportedHistory["sessions"][number]> = [];
+    for (const [providerInstanceId, { nativeId, lastRun, active }] of newest) {
+      // Without a checkout there is no folder for a session to resume in.
+      if (cwd === undefined) break;
+      const session = yield* nativeSessions
+        .collectOrUndefined({ providerInstanceId, nativeId, cwd, threadId })
+        .pipe(Effect.mapError((error) => failed(error.message)));
+      if (session === undefined) continue;
+      // It had seen the moved items up to the end of its last run.
+      const unseen = runOrdinals.findIndex((ordinal) => ordinal > lastRun);
+      const movedHistorySeen = unseen === -1 ? items.length : unseen;
+      sessions.push({ providerInstanceId, movedHistorySeen, active, session });
+    }
+    return yield* encodeHistory({ items, sessions }).pipe(
+      Effect.mapError(() => failed("The thread's history could not be packed.")),
+    );
+  });
 
   /** Uploads a file of the move there through its signed upload route. */
   const upload = Effect.fn("ThreadHandoff.upload")(function* (
@@ -794,7 +835,7 @@ const make = Effect.gen(function* () {
       const history = yield* upload(scope, handoff.environmentId, {
         name: "history.json",
         mimeType: "application/json",
-        bytes: new TextEncoder().encode(yield* historyFile(threadId)),
+        bytes: new TextEncoder().encode(yield* historyFile(threadId, cwd)),
       });
       const reportedAt = DateTime.formatIso(yield* DateTime.now);
       // What an older peer, which takes no history file, gets instead.

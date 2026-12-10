@@ -720,12 +720,37 @@ export const OrchestratorMcpImportedMessage = Schema.Struct({
 });
 export type OrchestratorMcpImportedMessage = typeof OrchestratorMcpImportedMessage.Type;
 
+/** A provider's own session files, and the folder its records name as the thread's workspace. */
+export const OrchestratorMcpNativeSession = Schema.Struct({
+  driver: ProviderDriverKind,
+  nativeId: TrimmedNonEmptyString,
+  cwd: TrimmedNonEmptyString,
+  files: Schema.Array(
+    Schema.Struct({
+      /** Relative to the provider's home folder, with `/` separators. */
+      path: TrimmedNonEmptyString,
+      contentBase64: Schema.String,
+    }),
+  ),
+});
+export type OrchestratorMcpNativeSession = typeof OrchestratorMcpNativeSession.Type;
+
 /**
- * A moved thread's visible turn items, oldest first. They keep their kind and content; the
- * receiving environment gives them its own ids and no run. Kinds it does not know are dropped.
+ * A moved thread's visible turn items, oldest first, and the provider sessions it can resume.
+ * The receiving environment gives the items its own ids and no run, and drops unknown kinds.
  */
 export const OrchestratorMcpImportedHistory = Schema.Struct({
   items: ForwardCompatibleUnionArray(OrchestrationV2TurnItemJson.members, "type"),
+  sessions: Schema.Array(
+    Schema.Struct({
+      providerInstanceId: ProviderInstanceId,
+      /** How many of `items` this session had seen. */
+      movedHistorySeen: NonNegativeInt,
+      /** The session the thread's conversation was in when it moved. */
+      active: Schema.Boolean,
+      session: OrchestratorMcpNativeSession,
+    }),
+  ),
 });
 export type OrchestratorMcpImportedHistory = typeof OrchestratorMcpImportedHistory.Type;
 
@@ -771,8 +796,7 @@ export const OrchestratorMcpThreadImportInput = Schema.Struct({
   ),
   /**
    * The thread's own history, uploaded with t3_attachment_prepare_upload as
-   * `OrchestratorMcpImportedHistory` JSON. It lands ahead of `messages`, which then hold only
-   * what the move adds.
+   * `OrchestratorMcpImportedHistory` JSON. `messages` then hold only what the move adds.
    */
   history: Schema.optional(
     Schema.Struct({ attachmentId: TrimmedNonEmptyString.check(Schema.isMaxLength(256)) }),

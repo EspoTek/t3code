@@ -6,6 +6,7 @@ import {
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2TurnItem,
+  type OrchestratorMcpImportedHistory,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 
@@ -129,6 +130,12 @@ export type PortableTurnItem = Extract<
 
 export const isPortableTurnItem = (item: OrchestrationV2TurnItem): item is PortableTurnItem =>
   portableItemTypes.has(item.type);
+
+/** A moved thread's history as its import takes it. */
+export interface MovedHistory {
+  readonly items: ReadonlyArray<PortableTurnItem>;
+  readonly sessions: OrchestratorMcpImportedHistory["sessions"];
+}
 
 /** The run-less events for a moved thread's own items, which come first in its history. */
 export function importedItemEvents(input: {

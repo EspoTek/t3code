@@ -3,6 +3,8 @@ import {
   OrchestratorMcpImportedHistory,
   type OrchestratorMcpThreadImportInput,
   type ProjectId,
+  type ServerProvider,
+  type ThreadId,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
@@ -25,6 +27,7 @@ import type * as ThreadImportService from "../../orchestration-v2/ThreadImportSe
 import * as ServerSettings from "../../serverSettings.ts";
 import { resolveWorktreesDirectory } from "../../worktreesDirectory.ts";
 import * as HandoffGit from "./HandoffGit.ts";
+import * as NativeSessionFiles from "./NativeSessionFiles.ts";
 
 /**
  * The checkout a handed-off thread works in here: its bundle, uploaded as a
@@ -43,11 +46,17 @@ export class HandoffImport extends Context.Service<
       readonly bundle: NonNullable<OrchestratorMcpThreadImportInput["bundle"]>;
       readonly subagentBranches?: OrchestratorMcpThreadImportInput["subagentBranches"];
     }) => Effect.Effect<ThreadImportService.ImportedWorkspace, OrchestratorMcpFailure>;
-    /** The moved thread's own history, from its uploaded file. The upload is spent either way. */
-    readonly readHistory: (input: {
+    /**
+     * The moved thread's own history, from its uploaded file, with the provider sessions this
+     * machine runs written into their homes for `threadId` in `cwd`. The upload is spent either way.
+     */
+    readonly applyHistory: (input: {
       readonly uploadOwner: string;
       readonly history: NonNullable<OrchestratorMcpThreadImportInput["history"]>;
-    }) => Effect.Effect<ReadonlyArray<ImportedHistory.PortableTurnItem>, OrchestratorMcpFailure>;
+      readonly providers: ReadonlyArray<ServerProvider>;
+      readonly cwd: string;
+      readonly threadId: ThreadId;
+    }) => Effect.Effect<ImportedHistory.MovedHistory, OrchestratorMcpFailure>;
   }
 >()("t3/peer/handoff/HandoffImport") {}
 
@@ -60,6 +69,7 @@ const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const git = yield* HandoffGit.HandoffGit;
   const uploadOwners = yield* PendingUploadOwners.PendingUploadOwners;
+  const nativeSessions = yield* NativeSessionFiles.NativeSessionFiles;
 
   /** The path of the caller's own pending upload `attachmentId`, named `what` in refusals. */
   const pendingUpload = Effect.fn("HandoffImport.pendingUpload")(function* (
@@ -100,26 +110,43 @@ const make = Effect.gen(function* () {
       Effect.andThen(uploadOwners.forget(attachmentId)),
     );
 
-  const readHistory: HandoffImport["Service"]["readHistory"] = Effect.fn(
-    "HandoffImport.readHistory",
+  const applyHistory: HandoffImport["Service"]["applyHistory"] = Effect.fn(
+    "HandoffImport.applyHistory",
   )(function* (input) {
+    const invalid = (message: string) =>
+      new OrchestratorMcpFailure({ code: "invalid_request", message });
     const historyPath = yield* pendingUpload(
       input.history.attachmentId,
       input.uploadOwner,
       "history",
     );
-    return yield* fileSystem.readFileString(historyPath).pipe(
+    const moved = yield* fileSystem.readFileString(historyPath).pipe(
       Effect.flatMap(decodeHistory),
-      Effect.map((history) => history.items.filter(ImportedHistory.isPortableTurnItem)),
-      Effect.mapError(
-        () =>
-          new OrchestratorMcpFailure({
-            code: "invalid_request",
-            message: "The thread's history could not be read. Move it again.",
-          }),
-      ),
+      Effect.mapError(() => invalid("The thread's history could not be read. Move it again.")),
       Effect.ensuring(cleanupPendingUpload(input.history.attachmentId)),
     );
+    const runsHere = (entry: (typeof moved.sessions)[number]) =>
+      input.providers.some(
+        (provider) =>
+          provider.enabled &&
+          provider.instanceId === entry.providerInstanceId &&
+          provider.driver === entry.session.driver,
+      );
+    // The conversation must continue in its own session. An older session for a provider this
+    // machine does not run could never be resumed here, so it is left out.
+    const stranded = moved.sessions.find((entry) => entry.active && !runsHere(entry));
+    if (stranded !== undefined) {
+      return yield* invalid(
+        `This machine has no ${stranded.session.driver} provider named ${stranded.providerInstanceId} to continue the thread's session in.`,
+      );
+    }
+    const sessions = moved.sessions.filter(runsHere);
+    for (const { providerInstanceId, session } of sessions) {
+      yield* nativeSessions
+        .install({ providerInstanceId, session, cwd: input.cwd, threadId: input.threadId })
+        .pipe(Effect.mapError((error) => invalid(error.message)));
+    }
+    return { items: moved.items.filter(ImportedHistory.isPortableTurnItem), sessions };
   });
 
   const applyBundle: HandoffImport["Service"]["applyBundle"] = Effect.fn(
@@ -195,7 +222,7 @@ const make = Effect.gen(function* () {
     }).pipe(Effect.ensuring(cleanupPendingUpload(input.bundle.attachmentId)));
   });
 
-  return HandoffImport.of({ applyBundle, readHistory });
+  return HandoffImport.of({ applyBundle, applyHistory });
 });
 
 export const layer = Layer.effect(HandoffImport, make).pipe(

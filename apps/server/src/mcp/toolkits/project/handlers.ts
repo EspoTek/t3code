@@ -682,13 +682,18 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 subagentBranches: input.subagentBranches,
                 uploadOwner: McpInvocationContext.pendingUploadOwner(scope),
               });
-        const historyItems =
-          input.history === undefined
+        const uploaded = input.history;
+        const movedHistory =
+          uploaded === undefined
             ? undefined
-            : handoffs.readHistory({
-                history: input.history,
-                uploadOwner: McpInvocationContext.pendingUploadOwner(scope),
-              });
+            : (target: { readonly threadId: ThreadId; readonly worktreePath: string | null }) =>
+                handoffs.applyHistory({
+                  history: uploaded,
+                  uploadOwner: McpInvocationContext.pendingUploadOwner(scope),
+                  providers,
+                  cwd: target.worktreePath ?? project.workspaceRoot,
+                  threadId: target.threadId,
+                });
         // A moved thread keeps its group only where Thread groups is on.
         const { group, ...moved } = input;
         return yield* imports
@@ -700,7 +705,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             interactionMode,
             linkOrigin,
             ...(workspace === undefined ? {} : { workspace }),
-            ...(historyItems === undefined ? {} : { historyItems }),
+            ...(movedHistory === undefined ? {} : { movedHistory }),
           })
           .pipe(
             Effect.mapError((error) =>
